@@ -397,6 +397,9 @@ input, textarea, select { font-family: inherit; }
   gap: 8px;
   margin: 0 0 16px;
 }
+.login-tabs[hidden] {
+  display: none;
+}
 .login-tab {
   flex: 1;
   border: 1px solid rgba(129, 140, 248, 0.25);

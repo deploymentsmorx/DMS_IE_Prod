@@ -3,6 +3,7 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const http = require("http");
+const https = require("https");
 const crypto = require("crypto");
 const { execSync } = require("child_process");
 
@@ -100,6 +101,34 @@ const MIME = {
   ".map": "application/json",
 };
 
+function proxyApi(req, res, reqUrl) {
+  const apiBase = getApiUrl();
+  const origin = apiBase.replace(/\/api$/i, "");
+  const target = new URL(origin + reqUrl.pathname + reqUrl.search);
+  const lib = target.protocol === "https:" ? https : http;
+  const headers = { ...req.headers, host: target.host };
+  delete headers["accept-encoding"];
+  const upstream = lib.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "https:" ? 443 : 80),
+      path: target.pathname + target.search,
+      method: req.method,
+      headers,
+    },
+    (up) => {
+      res.writeHead(up.statusCode || 502, up.headers);
+      up.pipe(res);
+    }
+  );
+  upstream.on("error", (err) => {
+    res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "Cannot reach the DMS server. " + (err && err.message ? err.message : "") }));
+  });
+  req.pipe(upstream);
+}
+
 function startUiServer() {
   const root = uiRoot();
   return new Promise((resolve, reject) => {
@@ -108,6 +137,11 @@ function startUiServer() {
         const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
         let urlPath = decodeURIComponent(reqUrl.pathname);
         if (urlPath === "/") urlPath = "/index.html";
+
+        if (urlPath === "/api" || urlPath.startsWith("/api/")) {
+          proxyApi(req, res, reqUrl);
+          return;
+        }
 
         if (urlPath === "/desktop-bridge.js") {
           const api = getApiUrl().replace(/\\/g, "\\\\").replace(/'/g, "\\'");

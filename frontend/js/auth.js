@@ -5,6 +5,7 @@ let currentUser = null;
 function showLogin() {
   document.getElementById("loginOverlay")?.classList.add("open");
   document.getElementById("appShell")?.classList.add("hidden");
+  window.applyDesktopAuthMode?.();
 }
 
 function showApp() {

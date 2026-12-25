@@ -160,6 +160,22 @@
     if (he && !he.value) he.value = m.hostname;
   }
 
+  function isDesktopApp() {
+    try {
+      return Boolean(window.smorxDesktop && typeof window.smorxDesktop.isDesktop === "function" && window.smorxDesktop.isDesktop());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function desktopActivated() {
+    try {
+      return Boolean(isDesktopApp() && typeof window.smorxDesktop.isActivated === "function" && window.smorxDesktop.isActivated());
+    } catch (e) {
+      return false;
+    }
+  }
+
   function showAuthTab(tab) {
     var loginForm = document.getElementById("loginForm");
     var activateForm = document.getElementById("activateForm");
@@ -170,6 +186,31 @@
     if (tabLogin) tabLogin.classList.toggle("active", tab === "login");
     if (tabAct) tabAct.classList.toggle("active", tab === "activate");
     if (tab === "activate") fillActivateFields();
+  }
+
+  function applyDesktopAuthMode() {
+    var tabs = document.querySelector(".login-tabs");
+    if (!isDesktopApp()) {
+      if (tabs) tabs.hidden = false;
+      showAuthTab("login");
+      return;
+    }
+    if (tabs) tabs.hidden = true;
+    showAuthTab(desktopActivated() ? "login" : "activate");
+  }
+  window.applyDesktopAuthMode = applyDesktopAuthMode;
+
+  function authApi(path) {
+    var base = "";
+    try {
+      if (window.smorxDesktop && typeof window.smorxDesktop.getApiUrl === "function") {
+        base = String(window.smorxDesktop.getApiUrl() || "").replace(/\/$/, "");
+      }
+    } catch (e) {}
+    if (!base && window.DOCSEARCH_API) base = String(window.DOCSEARCH_API).replace(/\/$/, "");
+    if (!base) return path;
+    if (path.indexOf("/api/") === 0) return base + path.slice(4);
+    return base + path;
   }
 
   function enterApp(data) {
@@ -207,7 +248,7 @@
     try { localStorage.removeItem(AUTH_KEY); } catch (e) {}
     if (btn) { btn.disabled = true; btn.textContent = "Signing in…"; }
 
-    fetch("/api/auth/login", {
+    fetch(authApi("/api/auth/login"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -252,7 +293,7 @@
     showActErr("");
     if (btn) { btn.disabled = true; btn.textContent = "Activating…"; }
 
-    fetch("/api/license/activate", {
+    fetch(authApi("/api/license/activate"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -281,7 +322,7 @@
           showActErr("");
           var loginUser = document.getElementById("loginUsername");
           if (loginUser) loginUser.value = email;
-          showAuthTab("login");
+          applyDesktopAuthMode();
           showErr("Activated. Sign in with your email and temporary password on this PC.");
         });
       })
@@ -305,6 +346,7 @@
   document.getElementById("activateForm").addEventListener("submit", window.doActivate);
   document.getElementById("dmsTabLogin").addEventListener("click", function () { showAuthTab("login"); });
   document.getElementById("dmsTabActivate").addEventListener("click", function () { showAuthTab("activate"); });
+  applyDesktopAuthMode();
   document.getElementById("actDetect").addEventListener("click", function () {
     try {
       localStorage.removeItem(DEVICE_KEY);
