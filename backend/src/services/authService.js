@@ -4,6 +4,8 @@ const path = require("path");
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const USERS_PATH = path.join(__dirname, "../data/users.json");
+const OVERRIDES_PATH = path.join(__dirname, "../data/password-overrides.json");
+const MIN_PASSWORD_LENGTH = 8;
 
 function getSecret() {
   return process.env.AUTH_SECRET || "smorx-advance-search-dev-secret";
@@ -22,6 +24,35 @@ function normalizeRole(role, fallback = "user") {
     .toLowerCase()
     .replace(/\s+/g, "_");
   return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(normalized) ? normalized : fallback;
+}
+
+function loadOverrides() {
+  try {
+    if (!fs.existsSync(OVERRIDES_PATH)) return {};
+    const raw = JSON.parse(fs.readFileSync(OVERRIDES_PATH, "utf8"));
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOverrides(overrides) {
+  const dir = path.dirname(OVERRIDES_PATH);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(OVERRIDES_PATH, JSON.stringify(overrides, null, 2));
+}
+
+function applyPasswordState(user) {
+  const override = loadOverrides()[user.id];
+  if (!override) return user;
+  return {
+    ...user,
+    passwordHash: override.passwordHash || user.passwordHash,
+    mustChangePassword:
+      override.mustChangePassword !== undefined
+        ? Boolean(override.mustChangePassword)
+        : Boolean(user.mustChangePassword),
+  };
 }
 
 function builtinUsers() {
@@ -50,7 +81,7 @@ function builtinUsers() {
       displayName: "Standard User",
       builtIn: true,
     },
-  ];
+  ].map(applyPasswordState);
 }
 
 function loadCustomUsers() {
@@ -70,7 +101,85 @@ function saveCustomUsers(users) {
 }
 
 function getUsers() {
-  return [...builtinUsers(), ...loadCustomUsers()];
+  return [...builtinUsers(), ...loadCustomUsers().map(applyPasswordState)];
+}
+
+function persistPassword(user, passwordHash, mustChangePassword) {
+  if (!user) return;
+  if (user.builtIn) {
+    const overrides = loadOverrides();
+    overrides[user.id] = {
+      passwordHash,
+      mustChangePassword: Boolean(mustChangePassword),
+    };
+    saveOverrides(overrides);
+    return;
+  }
+  const custom = loadCustomUsers();
+  const idx = custom.findIndex((item) => String(item.id) === String(user.id));
+  if (idx < 0) return;
+  custom[idx] = {
+    ...custom[idx],
+    passwordHash,
+    mustChangePassword: Boolean(mustChangePassword),
+    updatedAt: new Date().toISOString(),
+  };
+  saveCustomUsers(custom);
+}
+
+function setUserPassword(userId, newPassword, mustChangePassword) {
+  const password = String(newPassword || "");
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters` };
+  }
+  const user = getUsers().find((item) => String(item.id) === String(userId));
+  if (!user) return { ok: false, error: "User not found" };
+  persistPassword(user, hashPassword(password), mustChangePassword);
+  return { ok: true, user: sanitizeUser({ ...user, mustChangePassword: Boolean(mustChangePassword) }) };
+}
+
+function changePassword(actor, currentPassword, newPassword) {
+  if (!actor?.id) return { ok: false, error: "Authentication required" };
+  const user = getUsers().find((item) => String(item.id) === String(actor.id));
+  if (!user || user.passwordHash !== hashPassword(currentPassword)) {
+    return { ok: false, error: "Current password is incorrect" };
+  }
+  const next = String(newPassword || "");
+  if (next.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters` };
+  }
+  persistPassword(user, hashPassword(next), false);
+  if (user.kind === "engineer") {
+    const licenseService = require("./licenseService");
+    if (typeof licenseService.syncEngineerPassword === "function") {
+      licenseService.syncEngineerPassword(user.username, hashPassword(next), false);
+    }
+  }
+  return { ok: true, user: sanitizeUser({ ...user, passwordHash: hashPassword(next), mustChangePassword: false }) };
+}
+
+function resetManagedUserPassword(userId, temporaryPassword, actor) {
+  const target = getUsers().find((item) => String(item.id) === String(userId));
+  if (!canManageUser(actor, target)) {
+    return { ok: false, error: "You do not have permission to reset this account" };
+  }
+  if (target.builtIn) {
+    return { ok: false, error: "Built-in accounts change password after sign-in" };
+  }
+  const result = setUserPassword(target.id, temporaryPassword, true);
+  if (!result.ok) return result;
+  if (target.kind === "engineer") {
+    const licenseService = require("./licenseService");
+    if (typeof licenseService.syncEngineerPassword === "function") {
+      licenseService.syncEngineerPassword(target.username, hashPassword(temporaryPassword), true);
+    }
+  }
+  return {
+    ok: true,
+    username: target.username,
+    temporaryPassword: String(temporaryPassword),
+    mustChangePassword: true,
+  };
 }
 
 function sanitizeUser(user) {
@@ -180,6 +289,7 @@ function createUser({ username, displayName, role, password }, actor) {
     role: userRole,
     passwordHash: hashPassword(tempPassword),
     builtIn: false,
+    mustChangePassword: true,
     customerId: actor.customerId || "",
     createdAt: new Date().toISOString(),
   };
@@ -346,7 +456,13 @@ module.exports = {
   getRolePermissions,
   normalizeRole,
   getUsers: () => getUsers().map(sanitizeUser),
+  getRawUsers: () => getUsers(),
   getUsersForAdmin,
   canManageUser,
   findRawUser,
+  changePassword,
+  setUserPassword,
+  resetManagedUserPassword,
+  hashPassword,
+  MIN_PASSWORD_LENGTH,
 };

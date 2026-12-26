@@ -1,7 +1,10 @@
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const authService = require("./authService");
 
-let volatileStore = { customers: [] };
+const STORE_PATH = path.join(__dirname, "../data/customers.json");
+let memoryStore = null;
 
 function getSecret() {
   return process.env.AUTH_SECRET || "smorx-advance-search-dev-secret";
@@ -14,12 +17,78 @@ function hashPassword(password) {
     .digest("hex");
 }
 
+function readStoreFile() {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return { customers: [] };
+    const raw = JSON.parse(fs.readFileSync(STORE_PATH, "utf8"));
+    return { customers: Array.isArray(raw.customers) ? raw.customers : [] };
+  } catch {
+    return { customers: [] };
+  }
+}
+
+function writeStoreFile(store) {
+  fs.mkdirSync(path.dirname(STORE_PATH), { recursive: true });
+  fs.writeFileSync(STORE_PATH, JSON.stringify({ customers: store.customers || [] }, null, 2));
+}
+
+function hydrateFromUsersIfEmpty(store) {
+  if ((store.customers || []).length) return store;
+  const engineers = (authService.getRawUsers ? authService.getRawUsers() : []).filter(
+    (user) => user.kind === "engineer" && user.licenseKey
+  );
+  if (!engineers.length) return store;
+
+  const byLicense = new Map();
+  for (const user of engineers) {
+    const licenseKey = String(user.licenseKey || "").trim();
+    if (!licenseKey) continue;
+    if (!byLicense.has(licenseKey)) {
+      byLicense.set(licenseKey, {
+        customerId: user.customerId || `c_${crypto.randomBytes(6).toString("hex")}`,
+        companyName: user.companyName || licenseKey,
+        licenseKey,
+        installPasswordHash: user.installPasswordHash || "",
+        deviceId: user.deviceId || "",
+        hostName: user.hostName || "",
+        requireDevice: user.requireDevice !== false,
+        createdAt: user.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        engineers: [],
+      });
+    }
+    const customer = byLicense.get(licenseKey);
+    customer.engineers.push({
+      engineerId: user.id,
+      fullName: user.displayName || user.username,
+      email: String(user.username || "").toLowerCase(),
+      passwordHash: user.passwordHash,
+      installPasswordHash: user.installPasswordHash || customer.installPasswordHash,
+      deviceId: user.deviceId || "",
+      hostName: user.hostName || "",
+      role: user.role,
+      grantFullAccess: true,
+      mustChangePassword: Boolean(user.mustChangePassword),
+      activated: Boolean(user.activated),
+      createdAt: user.createdAt || new Date().toISOString(),
+    });
+  }
+
+  const hydrated = { customers: [...byLicense.values()] };
+  writeStoreFile(hydrated);
+  return hydrated;
+}
+
 function loadStore() {
-  return volatileStore;
+  if (!memoryStore) {
+    memoryStore = hydrateFromUsersIfEmpty(readStoreFile());
+  }
+  return memoryStore;
 }
 
 function saveStore(store) {
-  volatileStore = { customers: [...(store.customers || [])] };
+  memoryStore = { customers: [...(store.customers || [])] };
+  writeStoreFile(memoryStore);
 }
 
 function generateLicenseKey(existingKeys) {
@@ -195,6 +264,208 @@ function findCustomerByLicense(licenseKey) {
   return loadStore().customers.find((c) => c.licenseKey === key) || null;
 }
 
+function deviceStatus(payload = {}) {
+  const incomingDevice = String(payload.deviceId || payload.device_id || "").trim();
+  const incomingHost = String(
+    payload.hostName || payload.host_name || payload.hostname || ""
+  ).trim();
+  if (!incomingDevice) {
+    return { activated: false };
+  }
+
+  for (const customer of loadStore().customers) {
+    for (const engineer of customer.engineers || []) {
+      if (!engineer.activated) continue;
+      const approvedDevice = String(engineer.deviceId || customer.deviceId || "").trim();
+      const approvedHost = String(engineer.hostName || customer.hostName || "").trim();
+      if (!approvedDevice || approvedDevice !== incomingDevice) continue;
+      if (
+        approvedHost &&
+        incomingHost &&
+        approvedHost.toLowerCase() !== incomingHost.toLowerCase()
+      ) {
+        continue;
+      }
+      return {
+        activated: true,
+        licenseKey: customer.licenseKey,
+        email: engineer.email,
+        companyName: customer.companyName,
+        deviceId: approvedDevice,
+        hostName: approvedHost,
+      };
+    }
+  }
+
+  return { activated: false };
+}
+
+function deleteCustomer(customerId, actor) {
+  const id = String(customerId || "").trim();
+  const store = loadStore();
+  const customer = store.customers.find((item) => item.customerId === id);
+  if (!customer) return { ok: false, error: "Customer not found." };
+
+  store.customers = store.customers.filter((item) => item.customerId !== id);
+  saveStore(store);
+
+  for (const engineer of customer.engineers || []) {
+    authService.deleteUser(engineer.engineerId, actor);
+  }
+  return { ok: true, customerId: id, licenseKey: customer.licenseKey };
+}
+
+function syncEngineerPassword(email, passwordHash, mustChangePassword) {
+  const name = String(email || "").trim().toLowerCase();
+  if (!name || !passwordHash) return;
+  const store = loadStore();
+  let changed = false;
+  for (const customer of store.customers || []) {
+    const engineer = (customer.engineers || []).find((item) => item.email === name);
+    if (!engineer) continue;
+    engineer.passwordHash = passwordHash;
+    engineer.mustChangePassword = Boolean(mustChangePassword);
+    customer.updatedAt = new Date().toISOString();
+    changed = true;
+  }
+  if (changed) saveStore(store);
+}
+
+function forgotPassword(payload = {}) {
+  const email = String(payload.email || payload.username || "")
+    .trim()
+    .toLowerCase();
+  const newPassword = String(payload.newPassword || payload.new_password || payload.password || "");
+  const licenseKey = String(payload.licenseKey || payload.license_key || "").trim();
+  const installPassword = String(payload.installPassword || payload.install_password || "");
+  const deviceId = String(payload.deviceId || payload.device_id || "").trim();
+  const hostName = String(payload.hostName || payload.host_name || payload.hostname || "").trim();
+  const desktopReset = Boolean(deviceId);
+
+  if (!email) return { ok: false, error: "Email or username is required." };
+  if (newPassword.length < 8) {
+    return { ok: false, error: "New password must be at least 8 characters." };
+  }
+
+  const rawUser = authService.findRawUser(email);
+  if (!rawUser) return { ok: false, error: "Could not reset password. Check the email or username." };
+  if (rawUser.builtIn || rawUser.role === "superadmin") {
+    return { ok: false, error: "This account changes password after sign-in." };
+  }
+
+  const store = loadStore();
+  let customer = null;
+  let engineer = null;
+  for (const item of store.customers || []) {
+    const match = (item.engineers || []).find((entry) => entry.email === email);
+    if (match) {
+      customer = item;
+      engineer = match;
+      break;
+    }
+  }
+
+  if (customer && engineer) {
+    if (desktopReset) {
+      if (!hostName) return { ok: false, error: "Host name is required to reset password on this PC." };
+      const gate = checkDeviceGate(
+        {
+          builtIn: false,
+          kind: "engineer",
+          requireDevice: customer.requireDevice,
+          activated: Boolean(engineer.activated),
+          deviceId: engineer.deviceId || customer.deviceId,
+          hostName: engineer.hostName || customer.hostName,
+        },
+        deviceId,
+        hostName
+      );
+      if (!gate.ok) return gate;
+    } else {
+      if (!licenseKey || !installPassword) {
+        return { ok: false, error: "License key and install password are required." };
+      }
+      if (customer.licenseKey !== licenseKey) {
+        return { ok: false, error: "License key does not match this account." };
+      }
+      const installOk = engineer.installPasswordHash
+        ? engineer.installPasswordHash === hashPassword(installPassword)
+        : customer.installPasswordHash === hashPassword(installPassword);
+      if (!installOk) return { ok: false, error: "Invalid license key or install password." };
+    }
+  } else if (!rawUser.customerId) {
+    return {
+      ok: false,
+      error: "Ask your Admin to reset this account password, then sign in and change it.",
+    };
+  } else {
+    return { ok: false, error: "Could not reset password. Check the license details." };
+  }
+
+  const passwordHash = hashPassword(newPassword);
+  if (engineer) {
+    engineer.passwordHash = passwordHash;
+    engineer.mustChangePassword = false;
+    customer.updatedAt = new Date().toISOString();
+    saveStore(store);
+  }
+  const saved = authService.setUserPassword(rawUser.id, newPassword, false);
+  if (!saved.ok) return saved;
+  return { ok: true, username: rawUser.username };
+}
+
+function resetEngineerPassword(payload = {}, actor) {
+  const customerId = String(payload.customerId || payload.customer_id || "").trim();
+  const engineerId = String(payload.engineerId || payload.engineer_id || "").trim();
+  const email = String(payload.email || payload.username || "")
+    .trim()
+    .toLowerCase();
+  const temporaryPassword = String(
+    payload.temporaryPassword || payload.temporary_password || payload.password || ""
+  ).trim();
+
+  if (temporaryPassword.length < 6) {
+    return { ok: false, error: "Temporary password must be at least 6 characters." };
+  }
+
+  const store = loadStore();
+  const customer = store.customers.find((item) => item.customerId === customerId);
+  if (!customer) return { ok: false, error: "Customer not found." };
+
+  const engineer = (customer.engineers || []).find(
+    (item) => item.engineerId === engineerId || item.email === email
+  );
+  if (!engineer) return { ok: false, error: "Engineer account not found." };
+
+  engineer.passwordHash = hashPassword(temporaryPassword);
+  engineer.mustChangePassword = true;
+  customer.updatedAt = new Date().toISOString();
+  saveStore(store);
+
+  authService.upsertEngineerUser({
+    id: engineer.engineerId,
+    username: engineer.email,
+    displayName: engineer.fullName,
+    role: engineer.role,
+    passwordHash: engineer.passwordHash,
+    customerId: customer.customerId,
+    licenseKey: customer.licenseKey,
+    deviceId: engineer.deviceId,
+    hostName: engineer.hostName,
+    requireDevice: customer.requireDevice,
+    activated: Boolean(engineer.activated),
+    mustChangePassword: true,
+    installPasswordHash: engineer.installPasswordHash || customer.installPasswordHash,
+  });
+
+  return {
+    ok: true,
+    email: engineer.email,
+    temporaryPassword,
+    activated: Boolean(engineer.activated),
+  };
+}
+
 function activateLicense(payload = {}) {
   const licenseKey = String(payload.licenseKey || payload.license_key || "").trim();
   const installPassword = String(payload.installPassword || payload.install_password || "");
@@ -328,5 +599,10 @@ module.exports = {
   activateLicense,
   findCustomerByLicense,
   checkDeviceGate,
+  deviceStatus,
+  deleteCustomer,
+  resetEngineerPassword,
+  forgotPassword,
+  syncEngineerPassword,
   hashPassword,
 };

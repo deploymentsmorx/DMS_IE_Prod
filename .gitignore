@@ -11,7 +11,9 @@ backend/src/data/store.json
 backend/src/data/dms-aux.json
 backend/src/data/customers.json
 backend/src/data/users.json
+backend/src/data/password-overrides.json
 backend/src/data/otp-outbox/
+backend/src/data/ai-settings.json
 backend/backend/data/
 desktop/node_modules/
 desktop/dist-exe/
